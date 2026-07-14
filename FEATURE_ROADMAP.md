@@ -14,6 +14,10 @@
 | 流式对话 | `llm.stream()` + SSE | 无服务端会话状态 |
 | 单条录入 | `RecordStudent` 工具 + x-card 确认 | 一次只能处理一条 |
 | 条件查询 | `QueryStudents` 工具 + 内存过滤 | 无多步联动 |
+| x-card 交互卡片 | SSE `student_card` / `student_list` 驱动 | **概率性唤起**，依赖模型 tool calling（见 §1.3） |
+| X Markdown 流式渲染 | `XMarkdown` + 自定义 code/pre 组件 | 未启用 LaTeX / Mermaid / 内嵌 x-card 等插件 |
+| 对话数据流 | 手写 `fetch` + SSE 解析 + `useState` | 未用 X SDK，缺会话/重连/Provider 抽象 |
+| X Skill 开发辅助 | 未安装 | 演进功能需自行摸索 Ant Design X 最佳实践 |
 | 前端状态 | React `useState` | 刷新即丢失 |
 | 鉴权 | 无 | 任何人可访问 |
 
@@ -29,6 +33,266 @@
 | 6 | SQLite 持久化 | 轻量、与现有 Spring Boot SQLite 一致 |
 | 7 | 流式过程中刷新不中断 | 服务端持有生成任务，前端可重连 |
 
+### 1.3 已知问题 — 交互式卡片偶发不唤起
+
+在使用 AI 对话录入/查询学生信息时，前端有时能正常展示 **x-card 交互式卡片**（`StudentCard` / `StudentQueryCard`），有时却只返回普通 Markdown 文本，卡片不出现。
+
+#### 1.3.1 触发链路
+
+交互式卡片**不是前端自动推断的**，依赖完整链路：
+
+```text
+用户输入
+  → DeepSeek 调用 RecordStudent / QueryStudents 工具
+  → Flask 解析 gathered.tool_calls
+  → SSE 推送 event:student_card / event:student_list
+  → 前端 onStudentCard / onStudentList 设置 m.student / m.students
+  → App.tsx contentRender 渲染卡片组件
+```
+
+任意一环未走通，用户只会看到 Markdown 文本（或空白），**不会出现卡片**。
+
+**后端唯一入口**（`langai-demo/app.py`）：只有 `gathered.tool_calls` 非空时，才会发送卡片相关 SSE 事件；否则整轮对话仅有 `delta` 文本 + `done`。
+
+**前端渲染条件**（`antdesignx-demo/src/App.tsx`）：`m.student` / `m.students` 仅来自 SSE 回调，**不会**从 Markdown 正文反推结构化数据。
+
+**SSE 协议**
+
+| 事件 | 数据 | 前端行为 |
+|------|------|----------|
+| （默认） | `{"delta": "..."}` | 追加文本 |
+| `student_card` | `{"student": {...}}` | 渲染录入确认卡片 |
+| `student_list` | `{"students": [...], "filter": {...}}` | 渲染查询结果列表 |
+| `done` | `{"done": true}` | 结束 loading |
+| `error` | `{"error": "..."}` | 显示错误 |
+
+#### 1.3.2 根因分析（按概率排序）
+
+**① 模型未调用工具，改用文字回答（最常见）**
+
+当前配置：`temperature=0.7`、未设置 `tool_choice`、完全依赖 System Prompt 引导。
+
+| 用户说法 | 模型可能行为 | 结果 |
+|---------|-------------|------|
+| 「帮我录入张三，20岁」 | 调用 `RecordStudent` | ✅ 出现录入卡片 |
+| 「帮我录入张三，20岁」 | 文字回复「好的，张三，20岁…」 | ❌ 仅文本 |
+| 「查一下张三」 | 文字描述查询结果 | ❌ 无卡片 |
+| 「录入这 3 个学生：…」 | 文字列出多人信息 | ❌ 无卡片 |
+
+DeepSeek 通过 OpenAI 兼容 API 做 tool calling 时，**不保证 100% 走 native `tool_calls`**；模型有时将结构化信息写在正文中，后端不识别，前端不出卡片。
+
+**② 流式累积后 `tool_calls` 为空（技术隐患）**
+
+LangChain 流式场景下，工具参数分片到达（`tool_call_chunks`），最终合并进 `tool_calls`。可能出现：合并失败 → `tool_calls` 为空但 `invalid_tool_calls` 有值（**当前代码未处理**）。表现：有文字回复、无卡片，且不稳定。
+
+**③ 只处理第一个工具调用 `tool_calls[0]`**
+
+批量录入时若模型发起多个 tool call，只处理第一个；与 §3.1 批量录入规划相关。
+
+**④ 多轮对话历史丢失卡片上下文**
+
+前端组装历史时只传 `content`，卡片类 AI 消息的 `m.content` 往往为空（结构化数据在 `m.student` / `m.students`）。连续多轮时工具调用率下降；与 §3.2 持久化会话记忆强相关。
+
+**⑤ 意图边界模糊**
+
+如「张三是谁？」「录入」（信息不全）等，模型可能文字追问而非调工具。
+
+**⑥ 前端 / 协议层（相对少见）**
+
+`handleEvent` 不读取 SSE 的 `event:` 行，仅按 JSON 字段分发；当前 payload 形状匹配，一般不是主因。Spring Boot 不可用时走 `event:error`。
+
+#### 1.3.3 现象对照表
+
+| 现象 | 最可能原因 |
+|------|-----------|
+| 有 Markdown 文字，内容像学生信息，但没卡片 | 模型用文字代替 tool call（①） |
+| 完全空白或只有 loading | API Key / 网络 / 后端异常；或流中断 |
+| 第一次有卡片，第二轮类似操作没了 | 历史丢失 + 模型不再调工具（④） |
+| 「录入 3 个学生」只有部分或没有 | 只处理 `tool_calls[0]`（③） |
+| 同样一句话有时有有时无 | `temperature=0.7` + tool calling 不稳定（①） |
+| 查询类说法有文字总结，无列表卡片 | 模型自行「回答」，未调 `QueryStudents`（①） |
+
+#### 1.3.4 排查方法
+
+**后端日志**（`langai-demo/app.py` → `generate()` 流结束后）：
+
+```python
+print("content:", gathered.content if gathered else None)
+print("tool_calls:", getattr(gathered, "tool_calls", None))
+print("invalid_tool_calls:", getattr(gathered, "invalid_tool_calls", None))
+print("tool_call_chunks:", getattr(gathered, "tool_call_chunks", None))
+```
+
+| 日志结果 | 含义 |
+|---------|------|
+| `tool_calls` 为空，`content` 有内容 | 模型未调工具（①） |
+| `invalid_tool_calls` 非空 | 流式解析失败（②） |
+| `tool_calls` 有值但前端无卡片 | 查 SSE 传输或前端解析（⑥） |
+
+**浏览器 Network**：DevTools → `/api/chat` EventStream，确认是否有 `event:student_card` / `event:student_list`。
+
+#### 1.3.5 改进方向（与路线图衔接）
+
+| 方向 | 说明 | 关联章节 |
+|------|------|----------|
+| 强制工具调用 / 意图分类 | 录入/查询场景设置 `tool_choice`，或 invoke 做意图识别 | 短期可独立于 LangGraph |
+| 降低 temperature | 改为 `0.1~0.3`，减少随机性 | 短期 |
+| 处理 `invalid_tool_calls` | 流式合并失败时 fallback 解析 | 短期 |
+| 补全对话历史 | 卡片消息写入可读 `content` 再发给模型 | §3.2 |
+| 兜底 structured output | `tool_calls` 为空时从正文再抽一次 | 短期 |
+| LangGraph 批量录入 | 多 tool call / 批量 interrupt | §3.1 |
+
+**结论**：卡片是否出现，**完全取决于 DeepSeek 流式结束后是否留下有效的 `tool_calls`**。当前为「软约束 + 流式 chunk 拼接 + 仅处理第一个 tool call」，表现为**概率性唤起**。优先从 **tool calling 可靠性** 与 **流式解析容错** 两方面提升稳定性。
+
+### 1.4 Ant Design X 生态组件集成（X Markdown / X SDK / X Card / X Skill）
+
+Ant Design X 生态由四层组成：**UI 原子组件**（`@ant-design/x`）、**流式 Markdown**（`@ant-design/x-markdown`）、**对话数据流**（`@ant-design/x-sdk`）、**Agent 交互卡片**（`@ant-design/x-card`），以及面向 IDE 的 **开发技能库**（`@ant-design/x-skill`）。下表为各组件定位与本项目集成现状：
+
+| 包名 | 定位 | 本项目现状 | 集成深度 |
+|------|------|-----------|----------|
+| `@ant-design/x-markdown` | 流式友好、高性能 Markdown 渲染引擎 | 已用于 `MarkdownContent.tsx`（流式 tail + CodeHighlighter） | ⭐⭐ 基础 |
+| `@ant-design/x-sdk` | AI 对话数据流管理（请求、解析、状态、Provider） | 未安装；`api/chat.ts` 手写 SSE | ⭐ 未集成 |
+| `@ant-design/x-card` | A2UI 协议驱动的 Agent 动态 UI | 已用于录入/查询卡片（v0.9） | ⭐⭐⭐ 核心场景 |
+| `@ant-design/x-skill` | Cursor / Claude Code 等 IDE 的开发技能模板 | 未安装 | — 工程侧 |
+
+#### 1.4.1 X Markdown — 流式内容渲染
+
+**核心能力**
+
+- 基于 `marked`，支持 CommonMark / GFM
+- **流式渲染**：`streaming.hasNextChunk` / `tail` / 淡入动画，适配 LLM 逐 token 输出
+- **插件扩展**：LaTeX 公式、代码高亮、**Mermaid 图表**等
+- **自定义组件映射**：通过 `components` 替换 `code`、`pre` 等标签（项目已用于 `CodeHighlighter`）
+- 安全默认：无 `dangerouslySetInnerHTML` XSS 风险
+
+**当前用法**（`MarkdownContent.tsx`）：流式 tail + 块级代码走 `@ant-design/x` 的 `CodeHighlighter`。
+
+**深度集成收益**
+
+| 收益 | 说明 | 关联需求 |
+|------|------|----------|
+| 流式体验更稳 | 专用 Parser 处理未闭合标签，减少流式中途渲染抖动 | 流式对话 |
+| 富内容回答 | 启用 LaTeX / Mermaid 插件，AI 可输出公式、流程图 | 普通对话增强 |
+| 与 x-card 混排 | Markdown 自定义组件槽位可嵌入 x-card Surface | 录入/查询/批量确认 |
+| 与 RICH 范式对齐 | 配合 `Think` / `ThoughtChain` 展示推理过程 | 多步 Agent |
+| 减少自研渲染代码 | 统一走 X Markdown 插件体系 | 维护成本 |
+
+**规划动作**：P0 补充 Mermaid 插件；P2 历史消息文本统一 X Markdown 渲染；P4/P5 摘要文字与 x-card 同气泡混排。
+
+#### 1.4.2 X SDK — 对话数据流管理
+
+**核心能力**
+
+| API | 作用 |
+|-----|------|
+| `XRequest` | 通用流式 HTTP：SSE 分隔符、`transformStream`、超时/重试/abort |
+| `XStream` | 底层流解析 |
+| `useXChat` | 单会话消息：`onRequest`、`parser`、`defaultMessages`、loading/error |
+| `useXConversations` | 多会话列表与 `activeKey` 切换 |
+| `CustomChatProvider` | 适配非 OpenAI 标准后端（**Flask 自定义 SSE**） |
+| `DeepSeekChatProvider` | DeepSeek 直连（备用） |
+| `queueRequest` | 会话未就绪时排队，避免多会话竞态 |
+
+**当前替代方案**：`api/chat.ts` 手写 SSE 解析；`App.tsx` 用 `useState` 管 messages/loading/abort。
+
+**集成收益**
+
+| 收益 | 说明 | 替代/增强 |
+|------|------|-----------|
+| 统一 SSE 适配 | `CustomChatProvider` + `transformStream` 解析 `student_card` / `student_list` / `delta` | `api/chat.ts` |
+| 消息状态机 | `MessageStatus`（loading/updating/success/error/abort） | 手动 `loading` 字段 |
+| 结构化 parser | 一条响应拆成「文本 + 卡片」多条 `ParsedMessage` | 单 aiKey 混存 content + student |
+| 多会话 | `useXConversations` + `useXChat(conversationKey)` | §3.4 Conversations |
+| 历史加载 | async `defaultMessages` 对接 `GET /conversations/{id}/messages` | §3.2 会话记忆 |
+| 刷新重连 | `retryInterval` / `streamTimeout` + run 续传 | §3.7 流式恢复 |
+| JWT 注入 | `XRequest` middlewares 统一 Authorization | §3.5 鉴权 |
+| 卡片历史补全 | parser 序列化卡片为可读 content | §1.3 根因 ④ |
+
+**Flask 适配示意**
+
+```typescript
+// CustomChatProvider + transformStream 解析本项目 SSE
+// useXChat parser：student_card → StudentCard，delta → Markdown
+```
+
+**规划动作**：P0 安装 SDK 并替换 `streamChat`；P1 `useXConversations`；P2 run 续传 + async 历史。
+
+#### 1.4.3 X Card — Agent 驱动交互 UI（A2UI）
+
+**核心能力**
+
+- A2UI v0.9：`createSurface` → `updateComponents` → `updateDataModel` → `deleteSurface`
+- 声明式 JSON 命令流（非 AI 生成 HTML），安全、可渐进渲染
+- JSON Pointer 数据绑定 + 双向 `onDataChange`
+- `onAction` 回传用户操作 → Agent / `/runs/{id}/resume`
+- `registerCatalog` 组件目录与类型校验
+
+**当前用法**：前端收到 tool args 后 **`buildInitialCommands()` 本地生成** A2UI 命令；Agent 不直接产出 A2UI 流。
+
+**深度集成收益**
+
+| 收益 | 说明 | 关联需求 |
+|------|------|----------|
+| Agent-to-UI | 后端/LangGraph SSE 推送 A2UI 命令，前端纯渲染 | 批量录入、多步确认 |
+| 渐进式卡片 | 流式过程中字段逐步出现 | 体验 |
+| 统一 interrupt | 确认/取消 → `onAction` → resume | §3.1 / §3.3 |
+| 批量/变更卡 | 表格预览、before/after 对比 | §3.1 / §3.3 |
+
+**演进路径**
+
+```text
+现状：LLM tool_call args → Flask JSON → 前端 buildCommands → x-card
+目标：LangGraph → A2UI command stream → SSE → Box 渲染 → onAction → resume
+```
+
+**规划动作**：P0 维持 buildCommands + 稳定性；P4 `StudentBatchCard`；P5 `StudentUpdateCard`；P6 后端直出 A2UI。
+
+#### 1.4.4 X Skill — IDE 开发技能库（非运行时）
+
+**定位**：面向 Cursor / Claude Code 的 Agent Skills 模板，**不参与线上运行时**，加速路线图落地。
+
+**内置技能**：`use-x-chat`、`x-chat-provider`、`x-request`、`x-markdown`、x-card 相关模板。
+
+**收益**：加速 P0–P2 前端改造；统一 Ant Design X 最佳实践；降低 Flask SSE 适配成本。
+
+**规划动作**：执行 `npx x-skill` 注册到 Cursor；演进时引用 skill 中的 Provider/parser 模式。
+
+#### 1.4.5 四组件协同架构（目标态）
+
+```text
+antdesignx-demo
+  X SDK（useXConversations + useXChat + CustomProvider + XRequest）
+    → @ant-design/x UI（Bubble / Sender / Conversations）
+    → 气泡内：X Markdown（文本/公式/Mermaid）+ X Card（A2UI 交互）
+         ↑ SSE（delta + A2UI commands + run events）
+langai-demo（Flask + LangGraph）→ springboot-demo
+
+[开发时] X Skill → Cursor 辅助集成代码
+```
+
+#### 1.4.6 集成收益总览
+
+| 维度 | 现状 | + X Markdown | + X SDK | + X Card 深化 | + X Skill |
+|------|------|-------------|---------|---------------|-----------|
+| 流式对话 | 基础 | 富内容/稳定 | 状态机/重连 | — | — |
+| 交互卡片 | 概率唤起 | 可混排 | parser 分流 | Agent 直驱 | 加速实现 |
+| 多会话 | 无 | — | useXConversations | — | 加速 |
+| 刷新恢复 | 丢失 | — | retry/续传 | interrupt 恢复 | — |
+| 批量/多步 | 无 | Mermaid 说明 | run 生命周期 | 批量/变更卡 | 加速 |
+| 开发效率 | 手写 SSE | 插件即用 | Provider 抽象 | Catalog 复用 | IDE 辅助 |
+
+#### 1.4.7 组件集成实施顺序（并入总路线图）
+
+| 阶段 | X 生态任务 | 产出 |
+|------|-----------|------|
+| **P0** | 安装 X SDK；`CustomChatProvider` 适配 Flask；`useXChat` parser；注册 X Skill | 替代手写 SSE；卡片消息独立管理 |
+| **P0** | X Markdown 启用 Mermaid | AI 回答可含图表 |
+| **P1** | `useXConversations` + sessions API | 左侧多会话 |
+| **P2** | XRequest retry + run 续传；async `defaultMessages` | 刷新不丢 |
+| **P4** | `StudentBatchCard` + `/resume` | 批量录入 |
+| **P5** | `StudentUpdateCard` | 多步 Agent |
+| **P6** | 后端 A2UI 命令流；Markdown 内嵌 x-card | Agent 直驱 UI |
+
 ---
 
 ## 2. 总体架构演进
@@ -37,10 +301,11 @@
 ┌─────────────────────────────────────────────────────────────────┐
 │  antdesignx-demo (5173)                                         │
 │  ┌──────────────┐  ┌──────────────────────────────────────────┐ │
-│  │ Conversations│  │  Chat Area (Bubble / Sender / x-card)    │ │
+│  │ Conversations│  │  Chat Area (Bubble / Sender)               │ │
+│  │  (X SDK)      │  │  X Markdown + x-card (A2UI)               │ │
 │  │  (左侧会话)   │  │  + 登录页 / 路由守卫                      │ │
 │  └──────────────┘  └──────────────────────────────────────────┘ │
-│         │  JWT (localStorage) + conversationId + runId          │
+│         │  X SDK: useXChat + CustomChatProvider + JWT           │
 └─────────┼───────────────────────────────────────────────────────┘
           │ Vite proxy /api
           ▼
@@ -513,7 +778,8 @@ localStorage.removeItem('activeRun')
 
 ```mermaid
 graph TD
-    A[3.6 SQLite 持久化] --> B[3.5 鉴权]
+    X[X SDK + X Markdown + x-card] --> A[3.6 SQLite 持久化]
+    A --> B[3.5 鉴权]
     A --> C[3.2 会话记忆]
     C --> D[3.4 左侧会话管理]
     C --> E[3.7 流式刷新恢复]
@@ -522,12 +788,16 @@ graph TD
     F --> H[3.1 批量录入]
     E --> F
     B --> D
+    X --> D
+    X --> E
 ```
 
 **建议实施顺序**
 
 | 阶段 | 内容 | 产出 |
 |------|------|------|
+| **P0** | X SDK 集成 + X Skill 注册 + X Markdown Mermaid | CustomChatProvider 替代手写 SSE（见 §1.4） |
+| **P0** | x-card 唤起稳定性（temperature、`invalid_tool_calls`、历史补全） | 录入/查询卡片可靠唤起（见 §1.3） |
 | **P0** | SQLite + 鉴权 + 会话/消息 CRUD | 多用户、可存历史 |
 | **P1** | 左侧 Conversations + 路由 | 多会话 UI |
 | **P2** | Run 服务端化 + event_log + 刷新恢复 | 流式不丢 |
@@ -561,11 +831,14 @@ graph TD
 | 模块 | 改动 |
 |------|------|
 | 路由 | `Login` / `ChatLayout`（左 Conversations + 右聊天） |
-| `api/client.ts` | 统一 fetch + JWT + 401 处理 |
-| `api/chat.ts` | 从直连 `/chat` 改为 `runs` + `stream` 模式 |
-| `hooks/useRunStream.ts` | 管理 run 生命周期、重连、localStorage |
-| `App.tsx` | 拆为 `ChatPage`，会话 id 驱动消息加载 |
-| x-card 组件 | 增加 `runId` prop，确认时调 `/resume` |
+| `@ant-design/x-sdk` | 新增依赖；`CustomChatProvider` 适配 Flask SSE |
+| `hooks/useXChat.ts` | 替代 `App.tsx` 内 messages/loading 状态 |
+| `hooks/useXConversations.ts` | 多会话列表与切换（P1） |
+| `api/client.ts` | 统一 fetch + JWT + 401；或 XRequest middlewares |
+| `api/chat.ts` | 迁移至 X SDK Provider；废弃手写 `handleEvent` |
+| `components/MarkdownContent.tsx` | 启用 Mermaid/LaTeX 插件（P0/P6） |
+| `App.tsx` | 拆为 `ChatPage`；Bubble 绑定 `parsedMessages` |
+| x-card 组件 | 增加 `runId` prop；确认时调 `/resume`；P4/P5 批量/变更卡 |
 
 ---
 
@@ -600,10 +873,13 @@ graph TD
 | 现有 | 演进 |
 |------|------|
 | `app.py` 单文件 | 拆为 `routes/`、`graphs/`、`tools/`、`db/` |
-| `POST /chat` | 保留兼容或迁移到 `POST .../runs` |
-| `App.tsx` 单页 | `ChatLayout` + `Conversations` |
-| `StudentCard` | 增加 `onConfirm → /resume` |
+| `POST /chat` | 保留兼容或迁移到 `POST .../runs`；长期可 SSE 推送 A2UI 命令 |
+| `App.tsx` 单页 | `ChatLayout` + X SDK `useXConversations` |
+| `api/chat.ts` 手写 SSE | X SDK `CustomChatProvider` + `useXChat` parser |
+| `MarkdownContent.tsx` | X Markdown 插件化（Mermaid/LaTeX） |
+| `StudentCard` | 增加 `onConfirm → /resume`；P6 改为纯 A2UI 渲染 |
 | `StudentQueryCard` | 只读，无需改 interrupt 逻辑 |
+| 开发流程 | 安装 `@ant-design/x-skill`，Cursor 辅助集成 |
 | Spring Boot | 增加 `PUT /api/students/{id}` |
 
 ---
@@ -612,9 +888,14 @@ graph TD
 
 - [LangGraph 文档](https://langchain-ai.github.io/langgraph/)
 - [LangGraph SQLite Checkpointer](https://langchain-ai.github.io/langgraph/reference/checkpoints/#langgraph.checkpoint.sqlite.SqliteSaver)
-- [Ant Design X Conversations](https://x.ant.design/components/conversations)
+- [Ant Design X 组件总览](https://x.ant.design/components/introduce)
+- [Ant Design X SDK 介绍](https://x.ant.design/x-sdks/introduce)
+- [useXChat](https://x.ant.design/x-sdks/use-x-chat) / [XRequest](https://x.ant.design/x-sdks/x-request)
+- [X Markdown](https://github.com/ant-design/x/tree/main/packages/x-markdown)
 - [A2UI / x-card 介绍](https://x.ant.design/x-cards/introduce)
+- [X Skill 介绍](https://x.ant.design/x-skills/introduce)
+- [Ant Design X Conversations](https://x.ant.design/components/conversations)
 
 ---
 
-*文档版本：v1.0 | 基于 2026-07-15 项目现状整理*
+*文档版本：v1.1 | 基于 2026-07-15 项目现状整理，含 X 生态集成规划（§1.4）*
