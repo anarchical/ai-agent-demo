@@ -1,0 +1,27 @@
+.student-card {
+  min-width: 320px;
+  max-width: 420px;
+}
+
+.student-card-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-h);
+  margin-bottom: 4px;
+}
+
+.student-card-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.student-card-label {
+  font-size: 12px;
+  color: var(--text);
+}
+
+.student-card-result {
+  min-width: 280px;
+  max-width: 420px;
+}

@@ -1,0 +1,11 @@
+[project]
+name = "lang-ai-demo"
+version = "0.1.0"
+requires-python = ">=3.14"
+dependencies = [
+    "flask>=3.1.3",
+    "langchain>=1.3.13",
+    "langchain-openai>=1.3.5",
+    "python-dotenv>=1.2.2",
+    "requests>=2.34.2",
+]
