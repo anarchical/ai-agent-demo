@@ -6,7 +6,7 @@ plugins {
 
 group = 'com.eai'
 version = '0.0.1-SNAPSHOT'
-description = 'spring-boot-demo'
+description = 'springboot-demo'
 
 java {
     toolchain {

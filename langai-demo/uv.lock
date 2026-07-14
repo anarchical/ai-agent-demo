@@ -248,7 +248,7 @@ wheels = [
 ]
 
 [[package]]
-name = "lang-ai-demo"
+name = "langai-demo"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

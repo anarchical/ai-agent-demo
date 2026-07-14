@@ -9,14 +9,14 @@
 
 | 项目 | 技术栈 | 端口 | 作用 |
 |------|--------|------|------|
-| `lang-ai-demo` | Flask + LangChain + DeepSeek，uv 管理，Py3.14 | 5001 | AI 后端（编排层）|
+| `langai-demo` | Flask + LangChain + DeepSeek，uv 管理，Py3.14 | 5001 | AI 后端（编排层）|
 | `antdesignx-demo` | Vite + React19 + TS + Ant Design X，pnpm | 5173 | 前端聊天 UI |
-| `spring-boot-demo` | Spring Boot 4.1 + JPA + SQLite，Java25，gradle | 8080 | 学生数据服务 |
+| `springboot-demo` | Spring Boot 4.1 + JPA + SQLite，Java25，gradle | 8080 | 学生数据服务 |
 
 ## 关键架构决策
 
 - 前端只跟 Flask 通信；Vite 代理 `/api → 5001`（rewrite 去掉 `/api`）；Flask 服务端转发到 Spring Boot（无跨域，已移除 flask-cors）
-- DeepSeek 用 `ChatOpenAI`（OpenAI 兼容，base_url `https://api.deepseek.com/v1`，model `deepseek-chat`），key 在 `lang-ai-demo/.env`（已 gitignore；**建议轮换，key 曾明文出现**）
+- DeepSeek 用 `ChatOpenAI`（OpenAI 兼容，base_url `https://api.deepseek.com/v1`，model `deepseek-chat`），key 在 `langai-demo/.env`（已 gitignore；**建议轮换，key 曾明文出现**）
 - 意图识别用 **LangChain 工具调用**：`bind_tools([RecordStudent, QueryStudents])`，`/chat` 流式累积 chunk，结束时按 `tool_call["name"]` 分发
 - 前端用 **@ant-design/x-card**（A2UI v0.9 协议）渲染交互卡片
 
@@ -36,8 +36,8 @@
 
 ## 核心文件
 
-- `lang-ai-demo/app.py`：`RecordStudent`/`QueryStudents` 模型、`llm_with_tools`、`/chat`（工具分发）、`/students`(POST/GET 转发)、`fetch_and_filter_students()`
-- `spring-boot-demo/.../StudentController.java`：`POST /api/students`、`GET /api/students`；实体字段 `id,name(必填),age,gender,studentNo,major,phone,email`
+- `langai-demo/app.py`：`RecordStudent`/`QueryStudents` 模型、`llm_with_tools`、`/chat`（工具分发）、`/students`(POST/GET 转发)、`fetch_and_filter_students()`
+- `springboot-demo/.../StudentController.java`：`POST /api/students`、`GET /api/students`；实体字段 `id,name(必填),age,gender,studentNo,major,phone,email`
 - 前端 `src/`：
   - `api/chat.ts`（SSE 客户端 + `createStudent`）
   - `App.tsx`（消息渲染分发）
@@ -54,8 +54,8 @@
 ## 运行/测试
 
 ```bash
-cd spring-boot-demo && ./gradlew bootRun   # 你负责
-cd lang-ai-demo && uv run python app.py     # 注意先停旧进程（端口5001）
+cd springboot-demo && ./gradlew bootRun   # 你负责
+cd langai-demo && uv run python app.py     # 注意先停旧进程（端口5001）
 cd antdesignx-demo && pnpm dev              # localhost:5173（用 localhost 非 127.0.0.1）
 ```
 

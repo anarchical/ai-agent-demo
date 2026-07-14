@@ -45,7 +45,7 @@
           │ Vite proxy /api
           ▼
 ┌─────────────────────────────────────────────────────────────────┐
-│  lang-ai-demo (5001) — 编排层                                     │
+│  langai-demo (5001) — 编排层                                     │
 │  ┌─────────────┐  ┌──────────────┐  ┌────────────────────────┐ │
 │  │ Auth API    │  │ Session API  │  │ LangGraph Agent          │ │
 │  │ /auth/*     │  │ /conversations│ │ StateGraph + Checkpointer│ │
@@ -56,7 +56,7 @@
 │                   SQLite (agent.db)    requests 转发             │
 └──────────────────────────────────────────┼──────────────────────┘
                                            ▼
-                              spring-boot-demo (8080, student.db)
+                              springboot-demo (8080, student.db)
 ```
 
 ### 2.1 关键设计原则
@@ -97,7 +97,7 @@
 **依赖**
 
 ```bash
-cd lang-ai-demo && uv add langgraph langgraph-checkpoint-sqlite
+cd langai-demo && uv add langgraph langgraph-checkpoint-sqlite
 ```
 
 **图节点设计（批量录入子图）**
@@ -402,8 +402,8 @@ def require_auth():
 
 | 文件 | 归属 | 内容 |
 |------|------|------|
-| `spring-boot-demo/student.db` | Spring Boot | 学生业务数据 |
-| `lang-ai-demo/agent.db` | Flask | users, conversations, messages, agent_runs, checkpoints |
+| `springboot-demo/student.db` | Spring Boot | 学生业务数据 |
+| `langai-demo/agent.db` | Flask | users, conversations, messages, agent_runs, checkpoints |
 
 **ORM 选型（Flask）**
 
@@ -413,7 +413,7 @@ def require_auth():
 **初始化**
 
 ```python
-# lang-ai-demo/db.py
+# langai-demo/db.py
 def init_db():
     with get_conn() as conn:
         conn.executescript(SCHEMA_SQL)
